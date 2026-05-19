@@ -1,4 +1,4 @@
-# Hospital Management System
+# MEDICONNECT Hospital Management System
 
 A comprehensive Hospital Management System built with Java and JavaFX. 
 
