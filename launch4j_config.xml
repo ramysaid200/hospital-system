@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<launch4jConfig>
+  <dontWrapJar>false</dontWrapJar>
+  <headerType>gui</headerType>
+  <jar>C:\Users\ramy\Desktop\hospital system\MyApp\hospital_system.jar</jar>
+  <outfile>C:\Users\ramy\Desktop\hospital system\MyApp\HospitalSystem.exe</outfile>
+  <errTitle>HospitalSystem Error</errTitle>
+  <chdir>.</chdir>
+  <priority>normal</priority>
+  <downloadUrl>https://www.java.com</downloadUrl>
+  <customProcName>false</customProcName>
+  <stayAlive>false</stayAlive>
+  <manifest></manifest>
+  <icon></icon>
+  <classPath>
+    <mainClass>hospital.system.HospitalApp</mainClass>
+  </classPath>
+  <jre>
+    <path>jre</path>
+    <bundledJre64Bit>true</bundledJre64Bit>
+    <minVersion>21.0.0</minVersion>
+  </jre>
+</launch4jConfig>

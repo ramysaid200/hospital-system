@@ -1,0 +1,724 @@
+// HospitalApp.java
+// Full single-file JavaFX + SQLite hospital system
+// Save as HospitalApp.java
+// Requires JavaFX on module-path and sqlite-jdbc on classpath.
+
+package hospital.system;
+
+import javafx.application.Application;
+import javafx.application.Platform;
+import javafx.collections.*;
+import javafx.collections.transformation.FilteredList;
+import javafx.geometry.Insets;
+import javafx.geometry.Pos;
+import javafx.scene.Scene;
+import javafx.scene.control.*;
+import javafx.scene.control.cell.PropertyValueFactory;
+import javafx.scene.layout.*;
+import javafx.stage.Stage;
+
+import java.sql.*;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import javafx.scene.Node;
+
+public class HospitalApp extends Application {
+
+    // DB URL
+    private static final String DB_URL = "jdbc:sqlite:hospital.db";
+    private Connection conn;
+
+    // Auth state
+    private String currentUser = "";
+    private String currentRole = "";
+
+    // Observable lists used by TableViews
+    private final ObservableList<PatientRow> patientsList = FXCollections.observableArrayList();
+    private final ObservableList<DoctorRow> doctorsList = FXCollections.observableArrayList();
+    private final ObservableList<ApptRow> apptsList = FXCollections.observableArrayList();
+    private final ObservableList<PharmRow> pharmList = FXCollections.observableArrayList();
+    private final ObservableList<LabRow> labsList = FXCollections.observableArrayList();
+    private final ObservableList<BillRow> billsList = FXCollections.observableArrayList();
+    private final ObservableList<UserRow> usersList = FXCollections.observableArrayList();
+
+    private Stage primaryStage;
+
+    // ---------- startup DB ----------
+    private void openConn() throws SQLException { conn = DriverManager.getConnection(DB_URL); }
+    private void closeConn(){ try{ if(conn!=null) conn.close(); } catch(Exception ignored){} }
+
+    private void initDb() throws SQLException {
+        Statement st = conn.createStatement();
+        st.execute("PRAGMA foreign_keys = ON");
+        st.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE, password TEXT, role TEXT, linked_doctor_id INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS patients(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, dob TEXT, phone TEXT, address TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS doctors(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, specialty TEXT, phone TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS appointments(id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id INTEGER, doctor_id INTEGER, datetime TEXT, status TEXT, FOREIGN KEY(patient_id) REFERENCES patients(id), FOREIGN KEY(doctor_id) REFERENCES doctors(id))");
+        st.execute("CREATE TABLE IF NOT EXISTS pharmacy(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, qty INTEGER, price REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS labs(id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id INTEGER, test_name TEXT, datetime TEXT, result TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS bills(id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id INTEGER, amount REAL, details TEXT, datetime TEXT, insurance_claim TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT)");
+        st.close();
+
+        // default config values
+        PreparedStatement pconf = conn.prepareStatement("INSERT OR IGNORE INTO config(key,value) VALUES(?,?)");
+        pconf.setString(1,"deployment"); pconf.setString(2,"desktop"); pconf.executeUpdate();
+        pconf.setString(1,"insurance_enabled"); pconf.setString(2,"true"); pconf.executeUpdate();
+        pconf.setString(1,"hashing_enabled"); pconf.setString(2,"false"); pconf.executeUpdate();
+        pconf.setString(1,"project_budget"); pconf.setString(2,"50000"); pconf.executeUpdate();
+        pconf.setString(1,"project_timeline_days"); pconf.setString(2,"21"); pconf.executeUpdate();
+        pconf.close();
+
+        // ensure default users (plaintext password per request)
+        PreparedStatement ps = conn.prepareStatement("SELECT id FROM users WHERE username=?");
+        ps.setString(1,"admin"); ResultSet rs = ps.executeQuery();
+        boolean have = rs.next(); rs.close(); ps.close();
+        if(!have){
+            PreparedStatement ins = conn.prepareStatement("INSERT INTO users(username,password,role) VALUES(?,?,?)");
+            ins.setString(1,"admin"); ins.setString(2,"admin"); ins.setString(3,"admin"); ins.executeUpdate(); ins.close();
+        }
+        ps = conn.prepareStatement("SELECT id FROM users WHERE username=?");
+        ps.setString(1,"doctor"); rs = ps.executeQuery(); have = rs.next(); rs.close(); ps.close();
+        if(!have){
+            PreparedStatement ins = conn.prepareStatement("INSERT INTO users(username,password,role) VALUES(?,?,?)");
+            ins.setString(1,"doctor"); ins.setString(2,"doctor"); ins.setString(3,"doctor"); ins.executeUpdate(); ins.close();
+        }
+        ps = conn.prepareStatement("SELECT id FROM users WHERE username=?");
+        ps.setString(1,"reception"); rs = ps.executeQuery(); have = rs.next(); rs.close(); ps.close();
+        if(!have){
+            PreparedStatement ins = conn.prepareStatement("INSERT INTO users(username,password,role) VALUES(?,?,?)");
+            ins.setString(1,"reception"); ins.setString(2,"reception"); ins.setString(3,"receptionist"); ins.executeUpdate(); ins.close();
+        }
+    }
+
+    @Override
+    public void start(Stage stage) {
+        primaryStage = stage;
+        try {
+            openConn();
+            initDb();
+        } catch(SQLException ex){
+            ex.printStackTrace();
+            showError("Database initialization failed: " + ex.getMessage());
+            Platform.exit(); return;
+        }
+        stage.setTitle("Hospital System");
+        stage.setScene(loginScene());
+        stage.show();
+    }
+
+    // ---------- Login Scene ----------
+    private Scene loginScene(){
+        VBox root = new VBox(12); root.setPadding(new Insets(20)); root.setAlignment(Pos.CENTER);
+        Label title = new Label("Hospital System — Login");
+        TextField userF = new TextField(); userF.setPromptText("username");
+        PasswordField passF = new PasswordField(); passF.setPromptText("password");
+        Label msg = new Label();
+        Button login = new Button("Login");
+        login.setOnAction(e -> {
+            String u = userF.getText().trim(), p = passF.getText();
+            if(u.isEmpty()||p.isEmpty()){ msg.setText("Enter credentials"); return; }
+            try {
+                PreparedStatement ps = conn.prepareStatement("SELECT password,role FROM users WHERE username=?");
+                ps.setString(1,u); ResultSet rs = ps.executeQuery();
+                if(rs.next()){
+                    String stored = rs.getString(1);
+                    String role = rs.getString(2);
+                    // plaintext compare (hashing disabled per request)
+                    if(p.equals(stored)){
+                        currentUser = u; currentRole = role;
+                        primaryStage.setScene(mainScene());
+                    } else msg.setText("Invalid username/password");
+                } else msg.setText("Invalid username/password");
+                rs.close(); ps.close();
+            } catch(Exception ex){ ex.printStackTrace(); msg.setText("Login error"); }
+        });
+        Button exit = new Button("Exit"); exit.setOnAction(e->{ closeConn(); Platform.exit(); });
+        HBox hb = new HBox(10, login, exit); hb.setAlignment(Pos.CENTER);
+        root.getChildren().addAll(title, userF, passF, hb, msg);
+        return new Scene(root,420,260);
+    }
+
+    // ---------- Main Scene ----------
+    private Scene mainScene(){
+        BorderPane root = new BorderPane();
+        TabPane tabs = new TabPane();
+
+        Tab tBills = new Tab("Bills", billsPane());
+        Tab tPharm = new Tab("Pharmacy", pharmacyPane());
+        Tab tPatients = new Tab("Patients", patientsPane());
+        Tab tDoctors = new Tab("Doctors", doctorsPane());
+        Tab tAppts = new Tab("Appointments", appointmentsPane());
+        Tab tLabs = new Tab("Lab", labPane());
+        Tab tUsers = new Tab("Users", usersPane());
+        Tab tSettings = new Tab("Settings", settingsPane());
+
+        // Order by priority: Bills, Pharmacy, Patients, Doctors, Appointments, Lab, Users, Settings
+        if(currentRole.equals("admin")){
+            tabs.getTabs().addAll(tBills, tPharm, tPatients, tDoctors, tAppts, tLabs, tUsers, tSettings);
+        } else if(currentRole.equals("doctor")){
+            tabs.getTabs().addAll(tPatients, tAppts, tLabs);
+        } else if(currentRole.equals("receptionist")){
+            tabs.getTabs().addAll(tPatients, tAppts);
+        } else {
+            tabs.getTabs().addAll(tPatients);
+        }
+
+        HBox top = new HBox(10); top.setPadding(new Insets(8));
+        Label logged = new Label("User: "+currentUser+" ("+currentRole+")");
+        Button logout = new Button("Logout"); logout.setOnAction(e -> { currentUser=""; currentRole=""; primaryStage.setScene(loginScene()); });
+        Button exit = new Button("Exit"); exit.setOnAction(e -> { closeConn(); Platform.exit();});
+        top.getChildren().addAll(logged, logout, exit);
+
+        root.setTop(top); root.setCenter(tabs);
+        return new Scene(root,1000,650);
+    }
+
+    // ---------- Patients Pane ----------
+    private Node patientsPane(){
+        VBox box = new VBox(8); box.setPadding(new Insets(10));
+        TextField search = new TextField(); search.setPromptText("Search...");
+        TableView<PatientRow> table = new TableView<>();
+        TableColumn<PatientRow,Integer> idc = new TableColumn<>("ID"); idc.setCellValueFactory(new PropertyValueFactory<>("id")); idc.setPrefWidth(70);
+        TableColumn<PatientRow,String> namec = new TableColumn<>("Name"); namec.setCellValueFactory(new PropertyValueFactory<>("name")); namec.setPrefWidth(220);
+        TableColumn<PatientRow,String> dob = new TableColumn<>("DOB"); dob.setCellValueFactory(new PropertyValueFactory<>("dob"));
+        TableColumn<PatientRow,String> phone = new TableColumn<>("Phone"); phone.setCellValueFactory(new PropertyValueFactory<>("phone"));
+        TableColumn<PatientRow,String> addr = new TableColumn<>("Address"); addr.setCellValueFactory(new PropertyValueFactory<>("address"));
+        table.getColumns().addAll(idc,namec,dob,phone,addr);
+
+        FilteredList<PatientRow> filtered = new FilteredList<>(patientsList, p -> true);
+        table.setItems(filtered);
+        refreshPatients();
+
+        // Inputs with labels
+        TextField nameF = new TextField(); nameF.setPromptText("Name");
+        TextField dobF = new TextField(); dobF.setPromptText("YYYY-MM-DD");
+        TextField phoneF = new TextField(); phoneF.setPromptText("phone");
+        TextField addrF = new TextField(); addrF.setPromptText("address");
+
+        Label lName = new Label("Name"); Label lDob = new Label("DOB"); Label lPhone = new Label("Phone"); Label lAddr = new Label("Address");
+
+        // selection loads into fields
+        table.getSelectionModel().selectedItemProperty().addListener((obs,old,sel)->{
+            if(sel!=null){
+                nameF.setText(sel.getName()); dobF.setText(sel.getDob()); phoneF.setText(sel.getPhone()); addrF.setText(sel.getAddress());
+            }
+        });
+
+        Button add = new Button("Add");
+        add.setOnAction(e -> {
+            if(!allowed("patients:create")){ showError("No permission"); return; }
+            try{ PreparedStatement ps = conn.prepareStatement("INSERT INTO patients(name,dob,phone,address) VALUES(?,?,?,?)");
+                ps.setString(1, nameF.getText().trim()); ps.setString(2, dobF.getText().trim()); ps.setString(3, phoneF.getText().trim()); ps.setString(4, addrF.getText().trim());
+                ps.executeUpdate(); ps.close(); refreshPatients(); clear(nameF,dobF,phoneF,addrF);
+            } catch(Exception ex){ ex.printStackTrace(); showError("Add patient failed"); }
+        });
+
+        Button update = new Button("Update");
+        update.setOnAction(e -> {
+            PatientRow sel = table.getSelectionModel().getSelectedItem(); if(sel==null) return;
+            if(!allowed("patients:update")){ showError("No permission"); return; }
+            try{ PreparedStatement ps = conn.prepareStatement("UPDATE patients SET name=?,dob=?,phone=?,address=? WHERE id=?");
+                ps.setString(1,nameF.getText().trim()); ps.setString(2,dobF.getText().trim()); ps.setString(3,phoneF.getText().trim()); ps.setString(4,addrF.getText().trim());
+                ps.setInt(5, sel.getId()); ps.executeUpdate(); ps.close(); refreshPatients(); } catch(Exception ex){ ex.printStackTrace(); showError("Update failed"); }
+        });
+
+        Button del = new Button("Delete");
+        del.setOnAction(e -> {
+            PatientRow sel = table.getSelectionModel().getSelectedItem(); if(sel==null) return;
+            if(!allowed("patients:delete")){ showError("No permission"); return; }
+            try{ PreparedStatement ps = conn.prepareStatement("DELETE FROM patients WHERE id=?"); ps.setInt(1, sel.getId()); ps.executeUpdate(); ps.close(); refreshPatients(); } catch(Exception ex){ ex.printStackTrace(); showError("Delete failed"); }
+        });
+
+        if(!currentRole.equals("admin")){ add.setDisable(true); update.setDisable(true); del.setDisable(true); }
+
+        HBox form = new HBox(8, new VBox(4,lName,nameF), new VBox(4,lDob,dobF), new VBox(4,lPhone,phoneF), new VBox(4,lAddr,addrF), add, update, del);
+        box.getChildren().addAll(search, table, form);
+
+        search.textProperty().addListener((obs,old,val)->{
+            String lower = val==null? "": val.toLowerCase();
+            filtered.setPredicate(row -> {
+                if(lower.isEmpty()) return true;
+                return (row.getName()!=null && row.getName().toLowerCase().contains(lower))
+                        || (row.getPhone()!=null && row.getPhone().toLowerCase().contains(lower))
+                        || (row.getAddress()!=null && row.getAddress().toLowerCase().contains(lower))
+                        || String.valueOf(row.getId()).contains(lower);
+            });
+        });
+
+        return box;
+    }
+
+    // ---------- Doctors Pane ----------
+    private Node doctorsPane(){
+        VBox box=new VBox(8); box.setPadding(new Insets(10));
+        TextField search = new TextField(); search.setPromptText("Search...");
+        TableView<DoctorRow> table = new TableView<>();
+        TableColumn<DoctorRow,Integer> idc=new TableColumn<>("ID"); idc.setCellValueFactory(new PropertyValueFactory<>("id")); idc.setPrefWidth(70);
+        TableColumn<DoctorRow,String> namec=new TableColumn<>("Name"); namec.setCellValueFactory(new PropertyValueFactory<>("name")); namec.setPrefWidth(220);
+        TableColumn<DoctorRow,String> spec=new TableColumn<>("Specialty"); spec.setCellValueFactory(new PropertyValueFactory<>("specialty"));
+        TableColumn<DoctorRow,String> phone=new TableColumn<>("Phone"); phone.setCellValueFactory(new PropertyValueFactory<>("phone"));
+        table.getColumns().addAll(idc,namec,spec,phone);
+
+        FilteredList<DoctorRow> filtered = new FilteredList<>(doctorsList, p -> true);
+        table.setItems(filtered);
+        refreshDoctors();
+
+        TextField nameF=new TextField(); nameF.setPromptText("Name");
+        TextField specF=new TextField(); specF.setPromptText("Specialty");
+        TextField phoneF=new TextField(); phoneF.setPromptText("Phone");
+        Label lName=new Label("Name"); Label lSpec=new Label("Specialty"); Label lPhone=new Label("Phone");
+
+        table.getSelectionModel().selectedItemProperty().addListener((obs,old,sel)->{
+            if(sel!=null){ nameF.setText(sel.getName()); specF.setText(sel.getSpecialty()); phoneF.setText(sel.getPhone()); }
+        });
+
+        Button add=new Button("Add"); add.setOnAction(e->{ if(!allowed("doctors:create")){ showError("No permission"); return; } try{ PreparedStatement ps=conn.prepareStatement("INSERT INTO doctors(name,specialty,phone) VALUES(?,?,?)"); ps.setString(1,nameF.getText().trim()); ps.setString(2,specF.getText().trim()); ps.setString(3,phoneF.getText().trim()); ps.executeUpdate(); ps.close(); refreshDoctors(); clear(nameF,specF,phoneF); }catch(Exception ex){ex.printStackTrace(); showError("Add doctor failed"); }});
+        Button update=new Button("Update"); update.setOnAction(e->{ DoctorRow sel=table.getSelectionModel().getSelectedItem(); if(sel==null) return; if(!allowed("doctors:update")){ showError("No permission"); return; } try{ PreparedStatement ps=conn.prepareStatement("UPDATE doctors SET name=?,specialty=?,phone=? WHERE id=?"); ps.setString(1,nameF.getText().trim()); ps.setString(2,specF.getText().trim()); ps.setString(3,phoneF.getText().trim()); ps.setInt(4,sel.getId()); ps.executeUpdate(); ps.close(); refreshDoctors(); }catch(Exception ex){ex.printStackTrace(); showError("Update failed"); }});
+        Button del=new Button("Delete"); del.setOnAction(e->{ DoctorRow sel=table.getSelectionModel().getSelectedItem(); if(sel==null) return; if(!allowed("doctors:delete")){ showError("No permission"); return; } try{ PreparedStatement ps=conn.prepareStatement("DELETE FROM doctors WHERE id=?"); ps.setInt(1,sel.getId()); ps.executeUpdate(); ps.close(); refreshDoctors(); }catch(Exception ex){ex.printStackTrace(); showError("Delete failed"); }});
+
+        if(!currentRole.equals("admin")){ add.setDisable(true); update.setDisable(true); del.setDisable(true); }
+
+        HBox fields = new HBox(8, new VBox(4,lName,nameF), new VBox(4,lSpec,specF), new VBox(4,lPhone,phoneF), add, update, del);
+        box.getChildren().addAll(search, table, fields);
+
+        search.textProperty().addListener((obs,old,val)->{
+            String low = val==null? "": val.toLowerCase();
+            filtered.setPredicate(r -> {
+                if(low.isEmpty()) return true;
+                return (r.getName()!=null && r.getName().toLowerCase().contains(low))
+                        || (r.getSpecialty()!=null && r.getSpecialty().toLowerCase().contains(low))
+                        || (r.getPhone()!=null && r.getPhone().toLowerCase().contains(low))
+                        || String.valueOf(r.getId()).contains(low);
+            });
+        });
+
+        return box;
+    }
+
+    // ---------- Appointments Pane ----------
+    private Node appointmentsPane(){
+        VBox box=new VBox(8); box.setPadding(new Insets(10));
+        TextField search = new TextField(); search.setPromptText("Search...");
+        TableView<ApptRow> table=new TableView<>();
+        TableColumn<ApptRow,Integer> idc=new TableColumn<>("ID"); idc.setCellValueFactory(new PropertyValueFactory<>("id")); idc.setPrefWidth(70);
+        TableColumn<ApptRow,String> patc=new TableColumn<>("Patient"); patc.setCellValueFactory(new PropertyValueFactory<>("patient")); patc.setPrefWidth(220);
+        TableColumn<ApptRow,String> docc=new TableColumn<>("Doctor"); docc.setCellValueFactory(new PropertyValueFactory<>("doctor")); docc.setPrefWidth(220);
+        TableColumn<ApptRow,String> dtc=new TableColumn<>("When"); dtc.setCellValueFactory(new PropertyValueFactory<>("datetime"));
+        TableColumn<ApptRow,String> stc=new TableColumn<>("Status"); stc.setCellValueFactory(new PropertyValueFactory<>("status"));
+        table.getColumns().addAll(idc,patc,docc,dtc,stc);
+
+        FilteredList<ApptRow> filtered = new FilteredList<>(apptsList, p -> true);
+        table.setItems(filtered);
+        refreshAppointments();
+
+        ComboBox<ComboItem> patientCB=new ComboBox<>(); refreshPatientCombo(patientCB);
+        ComboBox<ComboItem> doctorCB=new ComboBox<>(); refreshDoctorCombo(doctorCB);
+        TextField datetimeF=new TextField(); datetimeF.setPromptText("YYYY-MM-DD HH:MM");
+
+        Label lPat=new Label("Patient"); Label lDoc=new Label("Doctor"); Label lWhen=new Label("When");
+
+        table.getSelectionModel().selectedItemProperty().addListener((obs,old,sel)->{
+            if(sel!=null){
+                refreshPatientCombo(patientCB); refreshDoctorCombo(doctorCB);
+                patientCB.setValue(findPatientComboByName(patientCB, sel.getPatient()));
+                doctorCB.setValue(findDoctorComboByName(doctorCB, sel.getDoctor()));
+                datetimeF.setText(sel.getDatetime());
+            }
+        });
+
+        Button add=new Button("Add"); add.setOnAction(e->{
+            if(!allowed("appointments:create")){ showError("No permission"); return; }
+            if(patientCB.getValue()==null || doctorCB.getValue()==null){ showError("Select patient and doctor"); return; }
+            try{ PreparedStatement ps=conn.prepareStatement("INSERT INTO appointments(patient_id,doctor_id,datetime,status) VALUES(?,?,?,?)"); ps.setInt(1, patientCB.getValue().id); ps.setInt(2, doctorCB.getValue().id); ps.setString(3, datetimeF.getText().trim()); ps.setString(4,"scheduled"); ps.executeUpdate(); ps.close(); refreshAppointments(); }catch(Exception ex){ex.printStackTrace(); showError("Add appointment failed"); }
+        });
+
+        Button del=new Button("Cancel"); del.setOnAction(e->{
+            ApptRow sel = table.getSelectionModel().getSelectedItem(); if(sel==null) return;
+            if(!allowed("appointments:delete")){ showError("No permission"); return; }
+            try{ PreparedStatement ps=conn.prepareStatement("UPDATE appointments SET status=? WHERE id=?"); ps.setString(1,"cancelled"); ps.setInt(2, sel.getId()); ps.executeUpdate(); ps.close(); refreshAppointments(); }catch(Exception ex){ex.printStackTrace(); showError("Cancel failed"); }
+        });
+
+        if(currentRole.equals("receptionist")){ add.setDisable(true); del.setDisable(true); }
+        else if(currentRole.equals("doctor")){ /* doctors allowed create/delete */ }
+        else if(!currentRole.equals("admin")){ add.setDisable(true); del.setDisable(true); }
+
+        HBox form = new HBox(8, new VBox(4,lPat,patientCB), new VBox(4,lDoc,doctorCB), new VBox(4,lWhen,datetimeF), add, del);
+        box.getChildren().addAll(search, table, form);
+
+        search.textProperty().addListener((obs,old,val)->{
+            String low = val==null? "": val.toLowerCase();
+            filtered.setPredicate(r -> {
+                if(low.isEmpty()) return true;
+                return (r.getPatient()!=null && r.getPatient().toLowerCase().contains(low))
+                        || (r.getDoctor()!=null && r.getDoctor().toLowerCase().contains(low))
+                        || (r.getDatetime()!=null && r.getDatetime().toLowerCase().contains(low))
+                        || (r.getStatus()!=null && r.getStatus().toLowerCase().contains(low))
+                        || String.valueOf(r.getId()).contains(low);
+            });
+        });
+
+        return box;
+    }
+
+    // ---------- Pharmacy Pane ----------
+    private Node pharmacyPane(){
+        VBox box=new VBox(8); box.setPadding(new Insets(10));
+        TextField search = new TextField(); search.setPromptText("Search...");
+        TableView<PharmRow> table=new TableView<>();
+        TableColumn<PharmRow,Integer> idc=new TableColumn<>("ID"); idc.setCellValueFactory(new PropertyValueFactory<>("id")); idc.setPrefWidth(70);
+        TableColumn<PharmRow,String> namec=new TableColumn<>("Name"); namec.setCellValueFactory(new PropertyValueFactory<>("name")); namec.setPrefWidth(300);
+        TableColumn<PharmRow,Integer> qtyc=new TableColumn<>("Qty"); qtyc.setCellValueFactory(new PropertyValueFactory<>("qty"));
+        TableColumn<PharmRow,Double> pricec=new TableColumn<>("Price"); pricec.setCellValueFactory(new PropertyValueFactory<>("price"));
+        table.getColumns().addAll(idc,namec,qtyc,pricec);
+
+        FilteredList<PharmRow> filtered = new FilteredList<>(pharmList, p->true);
+        table.setItems(filtered);
+        refreshPharmacy();
+
+        TextField nameF=new TextField(); nameF.setPromptText("Medicine");
+        TextField qtyF=new TextField(); qtyF.setPromptText("Qty");
+        TextField priceF=new TextField(); priceF.setPromptText("Price");
+        Label lName=new Label("Medicine"); Label lQty=new Label("Qty"); Label lPrice=new Label("Price");
+
+        table.getSelectionModel().selectedItemProperty().addListener((obs,old,sel)->{
+            if(sel!=null){ nameF.setText(sel.getName()); qtyF.setText(String.valueOf(sel.getQty())); priceF.setText(String.valueOf(sel.getPrice())); }
+        });
+
+        Button add=new Button("Add"); add.setOnAction(e->{ if(!allowed("pharmacy:manage")){showError("No permission");return;} try{ PreparedStatement ps=conn.prepareStatement("INSERT INTO pharmacy(name,qty,price) VALUES(?,?,?)"); ps.setString(1,nameF.getText().trim()); ps.setInt(2,Integer.parseInt(qtyF.getText().trim())); ps.setDouble(3,Double.parseDouble(priceF.getText().trim())); ps.executeUpdate(); ps.close(); refreshPharmacy(); clear(nameF,qtyF,priceF); }catch(Exception ex){ex.printStackTrace(); showError("Add failed"); }});
+        Button update=new Button("Update"); update.setOnAction(e->{ PharmRow sel=table.getSelectionModel().getSelectedItem(); if(sel==null) return; if(!allowed("pharmacy:manage")){showError("No permission");return;} try{ PreparedStatement ps=conn.prepareStatement("UPDATE pharmacy SET name=?,qty=?,price=? WHERE id=?"); ps.setString(1,nameF.getText().trim()); ps.setInt(2,Integer.parseInt(qtyF.getText().trim())); ps.setDouble(3,Double.parseDouble(priceF.getText().trim())); ps.setInt(4,sel.getId()); ps.executeUpdate(); ps.close(); refreshPharmacy(); }catch(Exception ex){ex.printStackTrace(); showError("Update failed"); }});
+        Button del=new Button("Delete"); del.setOnAction(e->{ PharmRow sel=table.getSelectionModel().getSelectedItem(); if(sel==null) return; if(!allowed("pharmacy:manage")){showError("No permission");return;} try{ PreparedStatement ps=conn.prepareStatement("DELETE FROM pharmacy WHERE id=?"); ps.setInt(1,sel.getId()); ps.executeUpdate(); ps.close(); refreshPharmacy(); }catch(Exception ex){ex.printStackTrace(); showError("Delete failed"); }});
+        Button dispense=new Button("Dispense"); dispense.setOnAction(e->{
+            PharmRow sel = table.getSelectionModel().getSelectedItem(); if(sel==null) return; if(!allowed("pharmacy:dispense")){showError("No permission");return;}
+            ChoiceDialog<Integer> pd = new ChoiceDialog<>(); pd.setHeaderText("Select patient id to bill");
+            pd.getItems().addAll(getAllPatientIds()); Optional<Integer> pres = pd.showAndWait(); if(pres.isEmpty()) return;
+            TextInputDialog qtyd = new TextInputDialog("1"); qtyd.setHeaderText("Qty to dispense"); Optional<String> rq = qtyd.showAndWait();
+            rq.ifPresent(qs -> {
+                try{
+                    int q = Integer.parseInt(qs);
+                    if(q<=0 || q> sel.getQty()){ showError("Invalid qty"); return; }
+                    PreparedStatement ps; ps = conn.prepareStatement("UPDATE pharmacy SET qty=qty - ? WHERE id=?"); ps.setInt(1,q); ps.setInt(2, sel.getId()); ps.executeUpdate(); ps.close();
+                    PreparedStatement pb = conn.prepareStatement("INSERT INTO bills(patient_id, amount, details, datetime, insurance_claim) VALUES(?,?,?,?,?)");
+                    pb.setInt(1, pres.get()); pb.setDouble(2, q*sel.getPrice()); pb.setString(3, "Pharmacy sale: "+sel.getName()); pb.setString(4, LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))); pb.setString(5,""); pb.executeUpdate(); pb.close();
+                    refreshPharmacy(); refreshBills();
+                }catch(Exception ex){ ex.printStackTrace(); }
+            });
+        });
+
+        if(!currentRole.equals("admin")){ add.setDisable(true); update.setDisable(true); del.setDisable(true); dispense.setDisable(true); }
+
+        HBox fields = new HBox(8, new VBox(4,lName,nameF), new VBox(4,lQty,qtyF), new VBox(4,lPrice,priceF), add, update, del, dispense);
+        box.getChildren().addAll(search, table, fields);
+
+        search.textProperty().addListener((obs,old,val)->{
+            String low = val==null? "": val.toLowerCase();
+            filtered.setPredicate(r -> {
+                if(low.isEmpty()) return true;
+                return (r.getName()!=null && r.getName().toLowerCase().contains(low)) || String.valueOf(r.getId()).contains(low);
+            });
+        });
+
+        return box;
+    }
+
+    // ---------- Lab Pane ----------
+    private Node labPane(){
+        VBox box=new VBox(8); box.setPadding(new Insets(10));
+        TextField search = new TextField(); search.setPromptText("Search...");
+        TableView<LabRow> table=new TableView<>();
+        TableColumn<LabRow,Integer> idc=new TableColumn<>("ID"); idc.setCellValueFactory(new PropertyValueFactory<>("id")); idc.setPrefWidth(70);
+        TableColumn<LabRow,String> patc=new TableColumn<>("Patient"); patc.setCellValueFactory(new PropertyValueFactory<>("patient"));
+        TableColumn<LabRow,String> testc=new TableColumn<>("Test"); testc.setCellValueFactory(new PropertyValueFactory<>("test"));
+        TableColumn<LabRow,String> resc=new TableColumn<>("Result"); resc.setCellValueFactory(new PropertyValueFactory<>("result"));
+        table.getColumns().addAll(idc,patc,testc,resc);
+
+        FilteredList<LabRow> filtered = new FilteredList<>(labsList, p->true);
+        table.setItems(filtered);
+        refreshLabs();
+
+        ComboBox<ComboItem> patCB=new ComboBox<>(); refreshPatientCombo(patCB);
+        TextField testF=new TextField(); testF.setPromptText("Test name");
+        TextField resF=new TextField(); resF.setPromptText("Result");
+        Label lPat=new Label("Patient"); Label lTest=new Label("Test"); Label lRes=new Label("Result");
+
+        table.getSelectionModel().selectedItemProperty().addListener((obs,old,sel)->{
+            if(sel!=null){ patCB.setValue(findPatientComboByName(patCB, sel.getPatient())); testF.setText(sel.getTest()); resF.setText(sel.getResult()); }
+        });
+
+        Button add=new Button("Add"); add.setOnAction(e->{ if(!allowed("labs:create")){showError("No permission");return;} if(patCB.getValue()==null) return; try{ PreparedStatement ps=conn.prepareStatement("INSERT INTO labs(patient_id,test_name,datetime,result) VALUES(?,?,?,?)"); ps.setInt(1,patCB.getValue().id); ps.setString(2,testF.getText().trim()); ps.setString(3, LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))); ps.setString(4,"pending"); ps.executeUpdate(); ps.close(); refreshLabs(); clear(testF,resF); }catch(Exception ex){ex.printStackTrace(); showError("Add failed"); }});
+        Button setRes=new Button("Set Result"); setRes.setOnAction(e->{ LabRow sel=table.getSelectionModel().getSelectedItem(); if(sel==null) return; if(!allowed("labs:update")){showError("No permission");return;} TextInputDialog d=new TextInputDialog(sel.getResult()==null? "": sel.getResult()); d.setHeaderText("Result"); Optional<String> r=d.showAndWait(); r.ifPresent(res->{ try{ PreparedStatement ps=conn.prepareStatement("UPDATE labs SET result=? WHERE id=?"); ps.setString(1,res); ps.setInt(2,sel.getId()); ps.executeUpdate(); ps.close(); refreshLabs(); }catch(Exception ex){ex.printStackTrace(); showError("Update failed");}}); });
+
+        if(!currentRole.equals("admin")){ add.setDisable(true); setRes.setDisable(true); }
+
+        HBox fields = new HBox(8, new VBox(4,lPat,patCB), new VBox(4,lTest,testF), new VBox(4,lRes,resF), add, setRes);
+        box.getChildren().addAll(search, table, fields);
+
+        search.textProperty().addListener((obs,old,val)->{
+            String low = val==null? "": val.toLowerCase();
+            filtered.setPredicate(r -> {
+                if(low.isEmpty()) return true;
+                return (r.getPatient()!=null && r.getPatient().toLowerCase().contains(low))
+                        || (r.getTest()!=null && r.getTest().toLowerCase().contains(low))
+                        || (r.getResult()!=null && r.getResult().toLowerCase().contains(low));
+            });
+        });
+
+        return box;
+    }
+
+    // ---------- Bills Pane ----------
+    private Node billsPane(){
+        VBox box=new VBox(8); box.setPadding(new Insets(10));
+        TextField search = new TextField(); search.setPromptText("Search...");
+        TableView<BillRow> table = new TableView<>();
+        TableColumn<BillRow,Integer> idc=new TableColumn<>("ID"); idc.setCellValueFactory(new PropertyValueFactory<>("id")); idc.setPrefWidth(70);
+        TableColumn<BillRow,String> patc=new TableColumn<>("Patient"); patc.setCellValueFactory(new PropertyValueFactory<>("patient"));
+        TableColumn<BillRow,Double> amtc=new TableColumn<>("Amount"); amtc.setCellValueFactory(new PropertyValueFactory<>("amount"));
+        TableColumn<BillRow,String> detc=new TableColumn<>("Details"); detc.setCellValueFactory(new PropertyValueFactory<>("details"));
+        table.getColumns().addAll(idc,patc,amtc,detc);
+
+        FilteredList<BillRow> filtered = new FilteredList<>(billsList, p->true);
+        table.setItems(filtered);
+        refreshBills();
+
+        ComboBox<ComboItem> patCB=new ComboBox<>(); refreshPatientCombo(patCB);
+        TextField amtF=new TextField(); amtF.setPromptText("Amount");
+        TextField detF=new TextField(); detF.setPromptText("Details");
+        Label lPat=new Label("Patient"); Label lAmt=new Label("Amount"); Label lDet=new Label("Details");
+
+        Button add=new Button("Add"); add.setOnAction(e->{ if(!allowed("bills:create")){showError("No permission");return;} if(patCB.getValue()==null) return; try{ PreparedStatement ps=conn.prepareStatement("INSERT INTO bills(patient_id,amount,details,datetime,insurance_claim) VALUES(?,?,?,?,?)"); ps.setInt(1,patCB.getValue().id); ps.setDouble(2,Double.parseDouble(amtF.getText().trim())); ps.setString(3,detF.getText().trim()); ps.setString(4, LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))); ps.setString(5,""); ps.executeUpdate(); ps.close(); refreshBills(); clear(amtF,detF); }catch(Exception ex){ex.printStackTrace(); showError("Add failed"); }});
+
+        Button checkIns=new Button("Check Insurance"); checkIns.setOnAction(e->{ if(patCB.getValue()==null){ showError("Select patient"); return; } Map<String,String> r = submitInsuranceClaimMock(patCB.getValue().id, 0.0, "Test"); showInfo("Insurance response: "+r.get("status")+" id="+r.get("claim_id")); });
+
+        if(!currentRole.equals("admin")) add.setDisable(true);
+
+        HBox fields = new HBox(8, new VBox(4,lPat,patCB), new VBox(4,lAmt,amtF), new VBox(4,lDet,detF), add, checkIns);
+        box.getChildren().addAll(search, table, fields);
+
+        search.textProperty().addListener((obs,old,val)->{
+            String low = val==null? "": val.toLowerCase();
+            filtered.setPredicate(r -> {
+                if(low.isEmpty()) return true;
+                return (r.getPatient()!=null && r.getPatient().toLowerCase().contains(low))
+                        || (r.getDetails()!=null && r.getDetails().toLowerCase().contains(low))
+                        || String.valueOf(r.getAmount()).contains(low);
+            });
+        });
+
+        return box;
+    }
+
+    // ---------- Users Pane ----------
+    private Node usersPane(){
+        VBox box=new VBox(8); box.setPadding(new Insets(10));
+        TextField search = new TextField(); search.setPromptText("Search...");
+        TableView<UserRow> table=new TableView<>();
+        TableColumn<UserRow,Integer> idc=new TableColumn<>("ID"); idc.setCellValueFactory(new PropertyValueFactory<>("id")); idc.setPrefWidth(70);
+        TableColumn<UserRow,String> userc=new TableColumn<>("Username"); userc.setCellValueFactory(new PropertyValueFactory<>("username"));
+        TableColumn<UserRow,String> rolec=new TableColumn<>("Role"); rolec.setCellValueFactory(new PropertyValueFactory<>("role"));
+        TableColumn<UserRow,String> linkedc=new TableColumn<>("LinkedDoctor"); linkedc.setCellValueFactory(new PropertyValueFactory<>("linkedDoctor"));
+        table.getColumns().addAll(idc,userc,rolec,linkedc);
+
+        FilteredList<UserRow> filtered = new FilteredList<>(usersList, p->true);
+        table.setItems(filtered);
+        refreshUsers();
+
+        TextField userF=new TextField(); userF.setPromptText("username");
+        PasswordField passF=new PasswordField(); passF.setPromptText("password");
+        ComboBox<String> roleBox=new ComboBox<>(); roleBox.getItems().addAll("admin","doctor","receptionist","pharmacist","accountant","lab");
+        ComboBox<ComboItem> docBox=new ComboBox<>(); refreshDoctorCombo(docBox);
+        Label lUser=new Label("Username"); Label lPass=new Label("Password"); Label lRole=new Label("Role"); Label lDoc=new Label("Linked Doctor");
+
+        Button add=new Button("Add"); add.setOnAction(e->{ if(!currentRole.equals("admin")){ showError("Admin only"); return; } if(userF.getText().trim().isEmpty()||passF.getText().isEmpty()||roleBox.getValue()==null) return; try{ PreparedStatement ps=conn.prepareStatement("INSERT INTO users(username,password,role,linked_doctor_id) VALUES(?,?,?,?)"); ps.setString(1,userF.getText().trim()); ps.setString(2,passF.getText()); ps.setString(3,roleBox.getValue()); if(docBox.getValue()!=null) ps.setInt(4, docBox.getValue().id); else ps.setNull(4, Types.INTEGER); ps.executeUpdate(); ps.close(); refreshUsers(); clear(userF,passF); }catch(Exception ex){ex.printStackTrace(); showError("Add user failed"); }});
+        Button update=new Button("Update"); update.setOnAction(e->{ UserRow sel = table.getSelectionModel().getSelectedItem(); if(sel==null) return; if(!currentRole.equals("admin")){ showError("Admin only"); return; } try{ PreparedStatement ps=conn.prepareStatement("UPDATE users SET username=?, role=?, linked_doctor_id=? WHERE id=?"); ps.setString(1,userF.getText().trim()); ps.setString(2, roleBox.getValue()); if(docBox.getValue()!=null) ps.setInt(3, docBox.getValue().id); else ps.setNull(3, Types.INTEGER); ps.setInt(4, sel.getId()); ps.executeUpdate(); ps.close(); refreshUsers(); }catch(Exception ex){ex.printStackTrace(); showError("Update failed"); }});
+        Button del=new Button("Delete"); del.setOnAction(e->{ UserRow sel=table.getSelectionModel().getSelectedItem(); if(sel==null) return; if(!currentRole.equals("admin")){ showError("Admin only"); return; } try{ PreparedStatement ps=conn.prepareStatement("DELETE FROM users WHERE id=?"); ps.setInt(1,sel.getId()); ps.executeUpdate(); ps.close(); refreshUsers(); }catch(Exception ex){ex.printStackTrace(); showError("Delete failed"); }});
+
+        if(!currentRole.equals("admin")){ add.setDisable(true); update.setDisable(true); del.setDisable(true); }
+
+        HBox fields = new HBox(8, new VBox(4,lUser,userF), new VBox(4,lPass,passF), new VBox(4,lRole,roleBox), new VBox(4,lDoc,docBox), add, update, del);
+        box.getChildren().addAll(search, table, fields);
+
+        table.getSelectionModel().selectedItemProperty().addListener((obs,old,sel)->{
+            if(sel!=null){
+                userF.setText(sel.getUsername());
+                roleBox.setValue(sel.getRole());
+                refreshDoctorCombo(docBox);
+                if(sel.getLinkedDoctor()!=null) docBox.setValue(findDoctorComboByName(docBox, sel.getLinkedDoctor()));
+            }
+        });
+
+        search.textProperty().addListener((obs,old,val)->{
+            String low = val==null? "": val.toLowerCase();
+            filtered.setPredicate(r -> {
+                if(low.isEmpty()) return true;
+                return (r.getUsername()!=null && r.getUsername().toLowerCase().contains(low))
+                        || (r.getRole()!=null && r.getRole().toLowerCase().contains(low))
+                        || (r.getLinkedDoctor()!=null && r.getLinkedDoctor().toLowerCase().contains(low));
+            });
+        });
+
+        return box;
+    }
+
+    // ---------- Settings Pane ----------
+    private Node settingsPane(){
+        VBox box=new VBox(8); box.setPadding(new Insets(10));
+        String deployment="desktop", insuranceEnabled="true", hashingEnabled="false", budget="50000", timeline="21";
+        try{
+            PreparedStatement ps=conn.prepareStatement("SELECT value FROM config WHERE key=?");
+            ps.setString(1,"deployment"); ResultSet rs=ps.executeQuery(); if(rs.next()) deployment=rs.getString(1); rs.close();
+            ps.setString(1,"insurance_enabled"); rs=ps.executeQuery(); if(rs.next()) insuranceEnabled=rs.getString(1); rs.close();
+            ps.setString(1,"hashing_enabled"); rs=ps.executeQuery(); if(rs.next()) hashingEnabled=rs.getString(1); rs.close();
+            ps.setString(1,"project_budget"); rs=ps.executeQuery(); if(rs.next()) budget=rs.getString(1); rs.close();
+            ps.setString(1,"project_timeline_days"); rs=ps.executeQuery(); if(rs.next()) timeline=rs.getString(1); rs.close();
+            ps.close();
+        }catch(Exception e){ e.printStackTrace(); }
+
+        Label lDeploy=new Label("Deployment:"); ComboBox<String> deployBox=new ComboBox<>(); deployBox.getItems().addAll("desktop","cloud"); deployBox.setValue(deployment);
+        Label lServer=new Label("Server URL (cloud):"); TextField serverUrl=new TextField(); serverUrl.setPromptText("https://api.example.com");
+        Label lIns=new Label("Enable Insurance Integration:"); CheckBox insCB=new CheckBox(); insCB.setSelected(Boolean.parseBoolean(insuranceEnabled));
+        Label lHash=new Label("Enable Password Hashing:"); CheckBox hashCB=new CheckBox(); hashCB.setSelected(Boolean.parseBoolean(hashingEnabled));
+        Label lBudget=new Label("Project Budget (EGP):"); TextField budgetF=new TextField(budget);
+        Label lTimeline=new Label("Project Timeline (days):"); TextField timelineF=new TextField(timeline);
+
+        Button save=new Button("Save Settings"); Button testIns=new Button("Test Insurance"); Label info=new Label();
+
+        save.setOnAction(e->{
+            try{
+                PreparedStatement up=conn.prepareStatement("INSERT OR REPLACE INTO config(key,value) VALUES(?,?)");
+                up.setString(1,"deployment"); up.setString(2, deployBox.getValue()); up.executeUpdate();
+                up.setString(1,"insurance_enabled"); up.setString(2, String.valueOf(insCB.isSelected())); up.executeUpdate();
+                up.setString(1,"hashing_enabled"); up.setString(2, String.valueOf(hashCB.isSelected())); up.executeUpdate();
+                up.setString(1,"project_budget"); up.setString(2, budgetF.getText()); up.executeUpdate();
+                up.setString(1,"project_timeline_days"); up.setString(2, timelineF.getText()); up.executeUpdate();
+                up.close();
+                info.setText("Settings saved.");
+                if(!hashCB.isSelected()) info.setText(info.getText() + " ⚠️ Hashing disabled (insecure).");
+            }catch(Exception ex){ ex.printStackTrace(); info.setText("Save failed: "+ex.getMessage()); }
+        });
+
+        testIns.setOnAction(e->{
+            if(!insCB.isSelected()){ info.setText("Insurance disabled"); return; }
+            info.setText("Sending test claim...");
+            new Thread(() -> {
+                try{ Thread.sleep(700); } catch(InterruptedException ignored){}
+                Platform.runLater(() -> info.setText("Insurance provider response: OK (simulated)")); 
+            }).start();
+        });
+
+        GridPane gp=new GridPane(); gp.setHgap(8); gp.setVgap(8);
+        gp.add(lDeploy,0,0); gp.add(deployBox,1,0);
+        gp.add(lServer,0,1); gp.add(serverUrl,1,1);
+        gp.add(lIns,0,2); gp.add(insCB,1,2);
+        gp.add(lHash,0,3); gp.add(hashCB,1,3);
+        gp.add(lBudget,0,4); gp.add(budgetF,1,4);
+        gp.add(lTimeline,0,5); gp.add(timelineF,1,5);
+        gp.add(save,0,6); gp.add(testIns,1,6);
+        gp.add(info,0,7,2,1);
+
+        box.getChildren().addAll(new Label("System Settings & Integrations"), gp);
+        return box;
+    }
+
+    // ---------- Helper methods: refresh lists, combos, queries ----------
+    private void refreshPatients(){
+        Platform.runLater(() -> {
+            patientsList.clear();
+            try{ Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT * FROM patients ORDER BY id DESC"); while(rs.next()){ patientsList.add(new PatientRow(rs.getInt("id"), rs.getString("name"), rs.getString("dob"), rs.getString("phone"), rs.getString("address"))); } rs.close(); st.close(); }catch(Exception e){ e.printStackTrace(); }
+        });
+    }
+    private void refreshDoctors(){
+        Platform.runLater(() -> {
+            doctorsList.clear();
+            try{ Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT * FROM doctors ORDER BY id DESC"); while(rs.next()){ doctorsList.add(new DoctorRow(rs.getInt("id"), rs.getString("name"), rs.getString("specialty"), rs.getString("phone"))); } rs.close(); st.close(); }catch(Exception e){ e.printStackTrace(); }
+        });
+    }
+    private void refreshAppointments(){
+        Platform.runLater(() -> {
+            apptsList.clear();
+            try{ PreparedStatement ps = conn.prepareStatement("SELECT a.id, p.name patient, d.name doctor, a.datetime, a.status FROM appointments a LEFT JOIN patients p ON a.patient_id=p.id LEFT JOIN doctors d ON a.doctor_id=d.id ORDER BY a.id DESC"); ResultSet rs = ps.executeQuery(); while(rs.next()){ apptsList.add(new ApptRow(rs.getInt("id"), rs.getString("patient"), rs.getString("doctor"), rs.getString("datetime"), rs.getString("status"))); } rs.close(); ps.close(); }catch(Exception e){ e.printStackTrace(); }
+        });
+    }
+    private void refreshPharmacy(){
+        Platform.runLater(() -> {
+            pharmList.clear();
+            try{ Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT * FROM pharmacy ORDER BY id DESC"); while(rs.next()){ pharmList.add(new PharmRow(rs.getInt("id"), rs.getString("name"), rs.getInt("qty"), rs.getDouble("price"))); } rs.close(); st.close(); }catch(Exception e){ e.printStackTrace(); }
+        });
+    }
+    private void refreshLabs(){
+        Platform.runLater(() -> {
+            labsList.clear();
+            try{ PreparedStatement ps = conn.prepareStatement("SELECT l.id, p.name patient, l.test_name, l.result FROM labs l LEFT JOIN patients p ON l.patient_id=p.id ORDER BY l.id DESC"); ResultSet rs = ps.executeQuery(); while(rs.next()){ labsList.add(new LabRow(rs.getInt("id"), rs.getString("patient"), rs.getString("test_name"), rs.getString("result"))); } rs.close(); ps.close(); }catch(Exception e){ e.printStackTrace(); }
+        });
+    }
+    private void refreshBills(){
+        Platform.runLater(() -> {
+            billsList.clear();
+            try{ PreparedStatement ps = conn.prepareStatement("SELECT b.id, p.name patient, b.amount, b.details FROM bills b LEFT JOIN patients p ON b.patient_id=p.id ORDER BY b.id DESC"); ResultSet rs = ps.executeQuery(); while(rs.next()){ billsList.add(new BillRow(rs.getInt("id"), rs.getString("patient"), rs.getDouble("amount"), rs.getString("details"))); } rs.close(); ps.close(); }catch(Exception e){ e.printStackTrace(); }
+        });
+    }
+    private void refreshUsers(){
+        Platform.runLater(() -> {
+            usersList.clear();
+            try{ PreparedStatement ps = conn.prepareStatement("SELECT u.id,u.username,u.role,d.name as dname FROM users u LEFT JOIN doctors d ON u.linked_doctor_id=d.id ORDER BY u.id DESC"); ResultSet rs = ps.executeQuery(); while(rs.next()){ usersList.add(new UserRow(rs.getInt("id"), rs.getString("username"), rs.getString("role"), rs.getString("dname"))); } rs.close(); ps.close(); }catch(Exception e){ e.printStackTrace(); }
+        });
+    }
+
+    private void refreshPatientCombo(ComboBox<ComboItem> cb){ cb.getItems().clear(); try{ Statement st=conn.createStatement(); ResultSet rs=st.executeQuery("SELECT id,name FROM patients ORDER BY name"); while(rs.next()) cb.getItems().add(new ComboItem(rs.getInt("id"), rs.getString("name"))); rs.close(); st.close(); }catch(Exception e){e.printStackTrace();} }
+    private void refreshDoctorCombo(ComboBox<ComboItem> cb){ cb.getItems().clear(); try{ Statement st=conn.createStatement(); ResultSet rs=st.executeQuery("SELECT id,name FROM doctors ORDER BY name"); while(rs.next()) cb.getItems().add(new ComboItem(rs.getInt("id"), rs.getString("name"))); rs.close(); st.close(); }catch(Exception e){e.printStackTrace();} }
+    private ComboItem findPatientComboByName(ComboBox<ComboItem> cb, String name){ if(name==null) return null; for(ComboItem it: cb.getItems()) if(it.label!=null && it.label.equals(name)) return it; return null; }
+    private ComboItem findDoctorComboByName(ComboBox<ComboItem> cb, String name){ if(name==null) return null; for(ComboItem it: cb.getItems()) if(it.label!=null && it.label.equals(name)) return it; return null; }
+
+    private List<Integer> getAllPatientIds(){
+        List<Integer> ids=new ArrayList<>();
+        try{ PreparedStatement ps=conn.prepareStatement("SELECT id FROM patients"); ResultSet rs=ps.executeQuery(); while(rs.next()) ids.add(rs.getInt(1)); rs.close(); ps.close(); }catch(Exception e){ e.printStackTrace(); }
+        return ids;
+    }
+
+    // ---------- Permissions ----------
+    private boolean allowed(String action){
+        if(currentRole==null) return false;
+        if(currentRole.equals("admin")) return true;
+        Map<String, Set<String>> perms = new HashMap<>();
+        perms.put("receptionist", Set.of("patients:view","appointments:view"));
+        perms.put("doctor", Set.of("patients:view","appointments:view","appointments:create","appointments:delete","labs:view","labs:update"));
+        perms.put("pharmacist", Set.of("pharmacy:manage","pharmacy:dispense"));
+        perms.put("accountant", Set.of("bills:create","bills:view"));
+        perms.put("lab", Set.of("labs:create","labs:view","labs:update"));
+        Set<String> my = perms.getOrDefault(currentRole, Set.of());
+        return my.contains(action) || my.contains(action.split(":")[0]+":view") || currentRole.equals("admin");
+    }
+
+    // ---------- Insurance mock ----------
+    private Map<String,String> submitInsuranceClaimMock(int patientId, double amount, String details){
+        Map<String,String> out = new HashMap<>();
+        out.put("status","accepted");
+        out.put("claim_id","SIM-"+System.currentTimeMillis());
+        out.put("message","Simulated OK");
+        return out;
+    }
+
+    // ---------- Alerts ----------
+    private void showError(String m){ Platform.runLater(()->{ Alert a=new Alert(Alert.AlertType.ERROR,m,ButtonType.OK); a.showAndWait(); }); }
+    private void showInfo(String m){ Platform.runLater(()->{ Alert a=new Alert(Alert.AlertType.INFORMATION,m,ButtonType.OK); a.showAndWait(); }); }
+
+    // ---------- Utility ----------
+    private void clear(TextField... f){ for(TextField t: f) if(t!=null) t.clear(); }
+
+    @Override public void stop() throws Exception { closeConn(); super.stop(); }
+
+    public static void main(String[] args){ launch(args); }
+
+    // ---------- Row model classes used by TableView ----------
+    public static class PatientRow { private final Integer id; private final String name, dob, phone, address; public PatientRow(Integer id,String name,String dob,String phone,String address){ this.id=id; this.name=name; this.dob=dob; this.phone=phone; this.address=address; } public Integer getId(){ return id; } public String getName(){ return name; } public String getDob(){ return dob; } public String getPhone(){ return phone; } public String getAddress(){ return address; } }
+    public static class DoctorRow { private final Integer id; private final String name, specialty, phone; public DoctorRow(Integer id,String name,String specialty,String phone){ this.id=id; this.name=name; this.specialty=specialty; this.phone=phone; } public Integer getId(){ return id; } public String getName(){ return name; } public String getSpecialty(){ return specialty; } public String getPhone(){ return phone; } }
+    public static class ApptRow { private final Integer id; private final String patient, doctor, datetime, status; public ApptRow(Integer id,String patient,String doctor,String datetime,String status){ this.id=id; this.patient=patient; this.doctor=doctor; this.datetime=datetime; this.status=status; } public Integer getId(){ return id; } public String getPatient(){ return patient; } public String getDoctor(){ return doctor; } public String getDatetime(){ return datetime; } public String getStatus(){ return status; } }
+    public static class PharmRow { private final Integer id; private final String name; private final Integer qty; private final Double price; public PharmRow(Integer id,String name,Integer qty,Double price){ this.id=id; this.name=name; this.qty=qty; this.price=price; } public Integer getId(){ return id; } public String getName(){ return name; } public Integer getQty(){ return qty; } public Double getPrice(){ return price; } }
+    public static class LabRow { private final Integer id; private final String patient, test, result; public LabRow(Integer id,String patient,String test,String result){ this.id=id; this.patient=patient; this.test=test; this.result=result; } public Integer getId(){ return id; } public String getPatient(){ return patient; } public String getTest(){ return test; } public String getResult(){ return result; } }
+    public static class BillRow { private final Integer id; private final String patient, details; private final Double amount; public BillRow(Integer id,String patient,Double amount,String details){ this.id=id; this.patient=patient; this.amount=amount; this.details=details; } public Integer getId(){ return id; } public String getPatient(){ return patient; } public Double getAmount(){ return amount; } public String getDetails(){ return details; } }
+    public static class UserRow { private final Integer id; private final String username, role, linkedDoctor; public UserRow(Integer id,String username,String role,String linkedDoctor){ this.id=id; this.username=username; this.role=role; this.linkedDoctor=linkedDoctor; } public Integer getId(){ return id; } public String getUsername(){ return username; } public String getRole(){ return role; } public String getLinkedDoctor(){ return linkedDoctor; } }
+
+    // small helper for ComboBox items
+    private static class ComboItem { final int id; final String label; ComboItem(int id,String label){this.id=id;this.label=label;} @Override public String toString(){return label;} }
+}

@@ -1,0 +1,15 @@
+<launch4jConfig>
+  <dontWrapJar>false</dontWrapJar>
+  <headerType>gui</headerType>
+  <jar>hospital_system.jar</jar>
+  <outfile>HospitalSystem.exe</outfile>
+  <errTitle>Hospital System</errTitle>
+  <classPath>
+      <mainClass>hospital.system.HospitalApp</mainClass>
+  </classPath>
+  <jre>
+      <path>jre</path>
+      <bundledJre64Bit>true</bundledJre64Bit>
+      <minVersion>21.0.0</minVersion>
+  </jre>
+</launch4jConfig>

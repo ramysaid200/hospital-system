@@ -1,0 +1,129 @@
+@echo off
+setlocal
+
+:: ============================
+:: === PATH CONFIGURATION ===
+:: ============================
+
+:: Main project folder
+set "PROJECT_DIR=%~dp0"
+set "JAR_FILE=%PROJECT_DIR%hospital_system.jar"
+
+:: JDK and jlink
+set "JDK_BIN=C:\Program Files\Java\jdk-21\bin"
+set "JDK_JMODS=C:\Program Files\Java\jdk-21\jmods"
+
+:: JavaFX SDK
+set "JAVAFX_JMODS=%PROJECT_DIR%javafx-sdk-21\jmods"
+
+:: Launch4j (CLI mode using .jar)
+set "LAUNCH4J_JAR=C:\Program Files (x86)\Launch4j\launch4j.jar"
+
+:: Output build folder
+set "BUILD_DIR=%PROJECT_DIR%MyApp"
+set "JRE_DIR=%BUILD_DIR%\jre"
+set "EXE_FILE=%BUILD_DIR%\HospitalSystem.exe"
+set "CONFIG_FILE=%BUILD_DIR%\launch4j_config.xml"
+set "LOG_FILE=%PROJECT_DIR%launch4j.log"
+
+
+:: ============================
+:: === CLEAN OLD BUILD ===
+:: ============================
+echo.
+echo ============================
+echo === Cleaning old build...
+echo ============================
+if exist "%BUILD_DIR%" rd /s /q "%BUILD_DIR%"
+if exist "%JRE_DIR%" rd /s /q "%JRE_DIR%"
+if exist "%EXE_FILE%" del "%EXE_FILE%"
+if exist "%LOG_FILE%" del "%LOG_FILE%"
+
+
+:: ============================
+:: === CREATE FOLDERS ===
+:: ============================
+echo.
+echo ============================
+echo === Creating directories...
+echo ============================
+mkdir "%BUILD_DIR%"
+
+
+:: ============================
+:: === COPY JAR ===
+:: ============================
+echo.
+echo ============================
+echo === Copying JAR...
+echo ============================
+copy "%JAR_FILE%" "%BUILD_DIR%\hospital_system.jar"
+
+
+:: ============================
+:: === CREATE CUSTOM JRE ===
+:: ============================
+echo.
+echo ============================
+echo === Creating custom JRE with jlink...
+echo ============================
+"%JDK_BIN%\jlink.exe" ^
+  --module-path "%JDK_JMODS%;%JAVAFX_JMODS%" ^
+  --add-modules java.base,java.sql,javafx.controls,javafx.fxml ^
+  --output "%JRE_DIR%" ^
+  --strip-debug --compress=2 --no-header-files --no-man-pages
+
+
+:: ============================
+:: === CREATE LAUNCH4J CONFIG ===
+:: ============================
+echo.
+echo ============================
+echo === Writing Launch4j config...
+echo ============================
+(
+echo ^<launch4jConfig^>
+echo   ^<dontWrapJar^>false^</dontWrapJar^>
+echo   ^<headerType^>gui^</headerType^>
+echo   ^<jar^>%BUILD_DIR%\hospital_system.jar^</jar^>
+echo   ^<outfile^>%EXE_FILE%^</outfile^>
+echo   ^<errTitle^>Hospital System^</errTitle^>
+echo   ^<classPath^>
+echo       ^<mainClass^>hospital.system.HospitalApp^</mainClass^>
+echo   ^</classPath^>
+echo   ^<jre^>
+echo       ^<path^>%JRE_DIR%^</path^>
+echo       ^<bundledJre64Bit^>true^</bundledJre64Bit^>
+echo       ^<minVersion^>21.0.0^</minVersion^>
+echo   ^</jre^>
+echo ^</launch4jConfig^>
+) > "%CONFIG_FILE%"
+
+
+:: ============================
+:: === RUN LAUNCH4J ===
+:: ============================
+echo.
+echo ============================
+echo === Running Launch4j (output logged to %LOG_FILE%)...
+echo ============================
+"%JDK_BIN%\java.exe" -jar "%LAUNCH4J_JAR%" "%CONFIG_FILE%" > "%LOG_FILE%" 2>&1
+
+
+:: ============================
+:: === DONE ===
+:: ============================
+if exist "%EXE_FILE%" (
+  echo.
+  echo ============================
+  echo === ✅ Build complete: %EXE_FILE%
+  echo ============================
+) else (
+  echo.
+  echo ============================
+  echo === ❌ Build failed. Check %LOG_FILE% for details.
+  echo ============================
+)
+
+pause
+endlocal
